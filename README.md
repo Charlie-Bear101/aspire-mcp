@@ -93,18 +93,21 @@ token as a header, delete the legacy route in `index.ts` and rotate `CONNECTOR_T
 
 - `aspire_preview_create` — (write token only) shows a new record and any likely duplicates. Saves nothing.
 - `aspire_apply_create` — (write token only) creates a previewed record, then finds it again to confirm it.
-  Covers companies, contacts, properties, putting a contact on a property, opportunities, tasks and issues.
+  Covers companies, contacts, properties, putting a contact on a property, opportunities, pay rates, tasks and issues.
   Records can't be deleted from here, so saving over a duplicate warning takes an explicit confirmation.
 
 ## Turning on editing
 
-1. In Aspire, make sure the API credential may update Contacts and Properties, and create the records listed above.
+1. In Aspire, make sure the API credential may update Contacts, Properties and Pay Rates, and create the records listed above.
 2. Set `WRITE_CONNECTOR_TOKEN` on the server to a new long random string, different from `CONNECTOR_TOKEN`.
 3. Add a second connector in Claude for the people who may edit. Send the write token as the
    `Authorization: Bearer <token>` request header.
 4. If your Claude account has no **Request headers** option for custom connectors, set
    `ALLOW_WRITE_TOKEN_IN_URL=true` and use `https://<your-host>/mcp/<write token>` as the URL. Anyone who
    sees that URL can edit your Aspire, and URLs can end up in logs, so treat it as a password.
+
+To change someone's pay or burden from a date on, create a new pay rate, which keeps the old one for earlier work.
+Editing an existing pay rate is for corrections, because it can change the cost of work already done.
 
 To turn editing off, remove `WRITE_CONNECTOR_TOKEN`.
 

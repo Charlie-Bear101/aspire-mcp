@@ -120,6 +120,7 @@ type EditableField = {
   path?: string[]; // where the value sits in the record Aspire returns (default: [field name])
   required?: boolean; // cannot be cleared
   lookup?: { resource: string; key: string; name: string }; // ID field: check it exists, show its name
+  invalid?: (value: any) => string | undefined; // reason to refuse a value
 };
 type EditableResource = {
   key: string;
@@ -128,6 +129,7 @@ type EditableResource = {
   handled: string[]; // every field of Aspire's PUT body that toBody accounts for
   refuse?: (row: Row) => string | undefined;
   toBody: (row: Row, changed: string[]) => Row; // row already has the changes applied
+  note?: string; // shown in the preview
 };
 
 const text = (path?: string[], required = false): EditableField => ({ type: "string", path, required });
@@ -135,6 +137,17 @@ const CONTACT_LOOKUP = { resource: "Contacts", key: "ContactID", name: "" };
 const ADDRESS_PARTS = ["AddressLine1", "AddressLine2", "City", "StateProvinceCode", "ZipCode"];
 const contactAddress = (kind: "Office" | "Home") =>
   Object.fromEntries(ADDRESS_PARTS.map((p) => [`${kind}${p}`, text([`${kind}Address`, p])]));
+
+const HOURLY_PAY: EditableField = {
+  type: "number",
+  required: true,
+  invalid: (v) => (v > 0 && v < 1000 ? undefined : "HourlyBasePay must be dollars per hour, above 0 and below 1000."),
+};
+const BURDEN_PERCENT: EditableField = {
+  type: "number",
+  required: true,
+  invalid: (v) => (v === 0 || (v >= 1 && v <= 100) ? undefined : "BurdenPercent must be 0, or 1 to 100. Write 20 for 20%."),
+};
 
 const pick = (row: Row, keys: string[]): Row => Object.fromEntries(keys.map((k) => [k, row[k] ?? null]));
 
@@ -162,6 +175,8 @@ const PROPERTY_CARRIED = [
   "PaymentTermsID", "IndustryID", "LeadSourceID", "CompetitorID", "PropertyGroupID", "Note",
   "ProductionNote", "SnowNote", "CollectionNotes", "IntegrationID", "PropertyTypeID",
 ];
+
+const PAY_RATE_FIELDS = ["PayRateID", "ContactID", "EffectiveDate", "HourlyBasePay", "BurdenPercent"];
 
 const EDITABLE: Record<string, EditableResource> = {
   Contacts: {
@@ -272,6 +287,17 @@ const EDITABLE: Record<string, EditableResource> = {
       };
     },
   },
+
+  PayRates: {
+    key: "PayRateID",
+    label: (r) => `${r.ContactName ?? `contact ${r.ContactID}`}, from ${String(r.EffectiveDate ?? "").slice(0, 10)}`,
+    fields: { HourlyBasePay: HOURLY_PAY, BurdenPercent: BURDEN_PERCENT },
+    handled: PAY_RATE_FIELDS,
+    toBody: (r) => pick(r, PAY_RATE_FIELDS),
+    note:
+      "This corrects the pay rate from its original start date, so it can change the cost of work already done. " +
+      "For a raise or a new burden from a certain date, add a new pay rate instead (aspire_preview_create).",
+  },
 };
 
 async function readRecord(resource: string, key: string, id: number): Promise<Row> {
@@ -341,6 +367,8 @@ async function previewChange(resource: string, id: number, requested: Changes) {
     if (!field) throw new Error(`"${name}" can't be edited on ${resource}. Editable: ${Object.keys(def.fields).join(", ")}`);
     if (value !== null && typeof value !== field.type) throw new Error(`${name} must be a ${field.type}.`);
     if (field.required && (value === null || (typeof value === "string" && !value.trim()))) throw new Error(`${name} can't be empty.`);
+    const invalid = value !== null && field.invalid?.(value);
+    if (invalid) throw new Error(invalid);
     const current = getAt(before, pathOf(name, field));
     if (sameValue(current, value)) continue;
     // The current ID may point at a record we can't read, which shouldn't block changing it.
@@ -358,6 +386,7 @@ async function previewChange(resource: string, id: number, requested: Changes) {
   return [
     `PREVIEW ONLY, nothing saved yet. ${resource} ${id} "${record}":`,
     ...lines,
+    ...(def.note ? ["", def.note] : []),
     "",
     "Show this to the user. Only after they approve, call aspire_apply_change with:",
     JSON.stringify({ change_id: changeId, record, changes }),
@@ -473,6 +502,7 @@ type CreatableResource = {
   similar?: (values: Changes) => string[]; // more OData conditions that may mean a duplicate
   isDuplicate?: (row: Row, values: Changes) => boolean; // narrows what the conditions matched
   note?: string; // shown in the preview
+  context?: (values: Changes) => Promise<string[]>; // what Aspire has now, shown in the preview
   toBody?: (values: Changes) => Row;
 };
 
@@ -488,6 +518,8 @@ const CONTACT_ID: CreateField = { type: "number", lookup: CONTACT_LOOKUP };
 const BRANCH_ID = idOf("Branches", "BranchID", "BranchName");
 const PROPERTY_ID = idOf("Properties", "PropertyID", "PropertyName");
 const PHONES = ["MobilePhone", "OfficePhone", "HomePhone"];
+
+const samePayRate = (v: Changes) => `ContactID eq ${v.ContactID} and EffectiveDate eq ${v.EffectiveDate}T00:00:00Z`;
 
 async function defaultBranch(): Promise<Changes> {
   const active = (await readRows("Branches", "Active eq true", 2)).map((b) => b.BranchID);
@@ -680,6 +712,29 @@ const CREATABLE: Record<string, CreatableResource> = {
     note: "This adds the opportunity only. Its estimate, services and status changes are done in Aspire.",
   },
 
+  PayRates: {
+    fields: {
+      ContactID: required(CONTACT_ID),
+      EffectiveDate: { ...day, required: true },
+      HourlyBasePay: HOURLY_PAY,
+      BurdenPercent: BURDEN_PERCENT,
+    },
+    check: async (v) => {
+      const [same] = await readRows("PayRates", samePayRate(v), 1);
+      if (same) return `Pay rate ${same.PayRateID} already starts on ${v.EffectiveDate} for this person. Correct that one with aspire_preview_change.`;
+    },
+    label: (v) => `pay rate for contact ${v.ContactID} from ${v.EffectiveDate}`,
+    read: { resource: "PayRates", key: "PayRateID", label: EDITABLE.PayRates.label, same: samePayRate },
+    context: async (v) => {
+      const rates = await readRows("PayRates", `ContactID eq ${v.ContactID}`, 200, "EffectiveDate desc");
+      return [
+        rates.length ? "Pay rates in Aspire now:" : "This person has no pay rate in Aspire yet.",
+        ...rates.map((r) => `- from ${String(r.EffectiveDate ?? "").slice(0, 10)}: $${r.HourlyBasePay} an hour, ${r.BurdenPercent}% burden`),
+      ];
+    },
+    note: "Earlier pay rates stay as they are, so the cost of work before the new date should not change.",
+  },
+
   Tasks: activity("Task"),
   Issues: activity("Issue"),
 };
@@ -698,6 +753,8 @@ async function findDuplicates(def: CreatableResource, values: Changes): Promise<
 function checkValue(name: string, field: CreateField, value: string | number | boolean) {
   if (typeof value !== field.type) throw new Error(`${name} must be a ${field.type}.`);
   if (field.lookup && !field.idList && !Number.isInteger(value)) throw new Error(`${name} must be a whole-number ID.`);
+  const invalid = field.invalid?.(value);
+  if (invalid) throw new Error(invalid);
   if (field.oneOf && !field.oneOf.includes(value as string)) throw new Error(`${name} must be one of: ${field.oneOf.join(", ")}.`);
   if (field.maxLength && String(value).length > field.maxLength) throw new Error(`${name} can be at most ${field.maxLength} characters.`);
   if (field.date) {
@@ -739,6 +796,7 @@ async function previewCreate(resource: string, requested: Changes) {
   if (refusal) throw new Error(refusal);
   createBody(def, values); // surface problems now rather than at save time
 
+  const context = (await def.context?.(values)) ?? [];
   const duplicates = await findDuplicates(def, values);
   for (const [k, v] of pendingCreates) if (Date.now() > v.expiresAt) pendingCreates.delete(k);
   const changeId = randomUUID();
@@ -748,6 +806,7 @@ async function previewCreate(resource: string, requested: Changes) {
   return [
     `PREVIEW ONLY, nothing saved yet. New record in ${resource}: "${record}"`,
     ...lines,
+    ...(context.length ? ["", ...context] : []),
     ...(def.note ? ["", def.note] : []),
     "This connector can't delete records, so a mistake has to be cleaned up in Aspire.",
     ...(duplicates.length
@@ -831,12 +890,12 @@ function registerEditTools(server: McpServer) {
     "aspire_preview_change",
     {
       description:
-        "Step 1 of editing an existing Aspire contact or property. Shows what would change, old value to new value, " +
+        "Step 1 of editing an existing Aspire contact, property or pay rate. Shows what would change, old value to new value, " +
         "and saves NOTHING. Find the record's ID with aspire_query first; if several match, ask the user which one. " +
         `Editable fields: ${fieldList}`,
       inputSchema: {
         resource: z.enum(Object.keys(EDITABLE) as [string, ...string[]]),
-        id: z.number().int().positive().describe("ContactID or PropertyID"),
+        id: z.number().int().positive().describe("ContactID, PropertyID or PayRateID"),
         changes: changesSchema.describe('Only the fields to change, e.g. {"MobilePhone": "440-555-0100"}. null clears a field.'),
       },
       annotations: { title: "Preview an Aspire change", readOnlyHint: true },
@@ -871,7 +930,7 @@ function registerEditTools(server: McpServer) {
       description:
         "Step 1 of adding a NEW record to Aspire. Shows what would be created and any likely duplicates, and saves NOTHING. " +
         "Look up IDs with aspire_query first. Ask the user for anything you don't know instead of guessing. " +
-        "PropertyContacts puts an existing contact on a property. AssignedTo is contact IDs separated by commas. " +
+        "PropertyContacts puts an existing contact on a property. PayRates gives a person new pay from a date on, and keeps the old rate for earlier work. AssignedTo is contact IDs separated by commas. " +
         `Fields (* = required, though BranchID and OpportunityStatusID fill themselves in when possible): ${createFieldList}`,
       inputSchema: {
         resource: z.enum(Object.keys(CREATABLE) as [string, ...string[]]),
@@ -903,7 +962,7 @@ function registerEditTools(server: McpServer) {
 }
 
 function buildServer(canWrite: boolean): McpServer {
-  const server = new McpServer({ name: canWrite ? "aspire" : "aspire-readonly", version: "1.3.0" });
+  const server = new McpServer({ name: canWrite ? "aspire" : "aspire-readonly", version: "1.4.0" });
   if (canWrite) registerEditTools(server);
 
   server.tool(

@@ -11,6 +11,7 @@ const freshSpec = () => ({
   paths: {
     "/Contacts": { put: { requestBody: json({ $ref: "#/components/schemas/ContactPut" }) } },
     "/Properties": { put: { requestBody: json({ $ref: "#/components/schemas/PropertyPut" }) } },
+    "/PayRates": { put: { requestBody: json(obj("PayRateID ContactID EffectiveDate HourlyBasePay BurdenPercent")) } },
   },
   components: {
     schemas: {
@@ -51,6 +52,9 @@ const freshDb = () => ({
   OpportunityStatuses: [{ OpportunityStatusID: 9, OpportunityStatus: "New", OpportunityStatusName: "New", Active: true }],
   Companies: [{ CompanyID: 1, CompanyName: "O'Neil Group", Active: true }],
   PropertyContacts: [{ PropertyID: 1, ContactID: 5, ContactName: "John Test", PrimaryContact: true, BillingContact: false }],
+  PayRates: [
+    { PayRateID: 4, ContactID: 6, ContactName: "Emp Loyee", EffectiveDate: "2026-10-29T00:00:00Z", HourlyBasePay: 26.5, BurdenPercent: 35 },
+  ],
   Opportunities: [],
   Activities: [],
   PropertyStatuses: [{ PropertyStatusID: 5, PropertyStatusName: "Customer" }, { PropertyStatusID: 6, PropertyStatusName: "Lost" }],
@@ -69,6 +73,9 @@ function put(resource, body) {
     for (const k of ["OfficeAddress", "HomeAddress"]) {
       for (const p of ["AddressLine1", "AddressLine2", "City", "StateProvinceCode", "ZipCode"]) row[k][p] = body[k]?.[p] ?? null;
     }
+  } else if (resource === "PayRates") {
+    const row = db.PayRates.find((r) => r.PayRateID === body.PayRateID);
+    for (const k of ["EffectiveDate", "HourlyBasePay", "BurdenPercent"]) row[k] = body[k] ?? null;
   } else {
     const row = db.Properties.find((r) => r.PropertyID === body.PropertyID);
     const from = { PropertyAddressLine1: "AddressLine1", PropertyAddressLine2: "AddressLine2", PropertyAddressCity: "City", PropertyAddressStateProvinceCode: "StateProvinceCode", PropertyAddressZipCode: "ZipCode", EmailInvoice: "EmailInvoiceFlag", LocalityID: "CountyID" };
@@ -82,7 +89,7 @@ function put(resource, body) {
   }
 }
 
-const KEYS = { Companies: "CompanyID", Contacts: "ContactID", Properties: "PropertyID", Opportunities: "OpportunityID", Activities: "ActivityID" };
+const KEYS = { Companies: "CompanyID", Contacts: "ContactID", Properties: "PropertyID", Opportunities: "OpportunityID", Activities: "ActivityID", PayRates: "PayRateID" };
 function post(resource, body) {
   const add = (table, row) => db[table].push({ ...(KEYS[table] && { [KEYS[table]]: 1000 + db[table].length }), ...row });
   const day = (v) => v ?? null;
@@ -100,8 +107,8 @@ function post(resource, body) {
 }
 // Just enough OData to run the server's filters, case-insensitive like Aspire's database.
 function matches(filter, row) {
-  const js = filter.replace(/'((?:[^']|'')*)'|(contains|startswith)\(|\b(eq|and|or|true|false)\b|([A-Za-z]\w*)/g, (m, str, fn, op, name) =>
-    str !== undefined ? JSON.stringify(str.replace(/''/g, "'").toLowerCase()) : fn ? `${fn}(` : op ? ({ eq: "===", and: "&&", or: "||" })[op] ?? op : `f("${name}")`);
+  const js = filter.replace(/(\d{4}-\d\d-\d\dT[\d:]+Z)|'((?:[^']|'')*)'|(contains|startswith)\(|\b(eq|and|or|true|false)\b|([A-Za-z]\w*)/g, (m, date, str, fn, op, name) =>
+    date ? JSON.stringify(date.toLowerCase()) : str !== undefined ? JSON.stringify(str.replace(/''/g, "'").toLowerCase()) : fn ? `${fn}(` : op ? ({ eq: "===", and: "&&", or: "||" })[op] ?? op : `f("${name}")`);
   const f = (n) => (typeof row[n] === "string" ? row[n].toLowerCase() : row[n]);
   return new Function("f", "contains", "startswith", `return ${js}`)(f, (a, b) => !!a?.includes(b), (a, b) => !!a?.startsWith(b));
 }
@@ -315,4 +322,25 @@ test("create: mismatched values and missing permission", async () => {
   assert.equal(posts.length, 0);
   putStatus = 403;
   assert.match((await create(p)).text, /may not have permission to create Companies/);
+});
+test("pay rates: a new one keeps the old, a correction changes only that field", async () => {
+  const p = await previewNew("PayRates", { ContactID: 6, EffectiveDate: "2027-01-01", HourlyBasePay: 30, BurdenPercent: 20 });
+  assert.match(p.text, /"Emp Loyee" \(ID 6\)[\s\S]*from 2026-10-29: \$26.5 an hour, 35% burden/);
+  assert.equal(posts.length, 0);
+  assert.match((await create(p)).text, /^Created and confirmed: PayRates PayRateID 1001, [^\n]*$/);
+  assert.deepEqual(posts[0].body, { ContactID: 6, EffectiveDate: "2027-01-01T00:00:00Z", HourlyBasePay: 30, BurdenPercent: 20 });
+  assert.deepEqual(db.PayRates[0], freshDb().PayRates[0]);
+  const fix = await preview("PayRates", 4, { BurdenPercent: 20 });
+  assert.match(fix.text, /"Emp Loyee, from 2026-10-29"[\s\S]*BurdenPercent: 35 -> 20[\s\S]*work already done/);
+  assert.match((await call("aspire_apply_change", applyArgs(fix))).text, /Saved and confirmed[\s\S]*No other fields changed/);
+  assert.deepEqual(db.PayRates[0], { ...freshDb().PayRates[0], BurdenPercent: 20 });
+});
+test("pay rate refusals", async () => {
+  const rate = { ContactID: 6, EffectiveDate: "2027-01-01", HourlyBasePay: 30, BurdenPercent: 20 };
+  for (const [v, why] of [
+    [{ ...rate, BurdenPercent: 0.2 }, /Write 20 for 20%/], [{ ...rate, HourlyBasePay: 80000 }, /dollars per hour/], [{ ...rate, HourlyBasePay: null }, /Still needed.*HourlyBasePay/],
+    [{ ...rate, EffectiveDate: "2026-10-29" }, /Pay rate 4 already starts/],
+  ]) assert.match((await previewNew("PayRates", v)).text, why);
+  assert.match((await preview("PayRates", 4, { BurdenPercent: 0.2 })).text, /Write 20 for 20%/);
+  assert.ok((await preview("PayRates", 4, { ContactID: 5 })).error);
 });
