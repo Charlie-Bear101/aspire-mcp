@@ -45,10 +45,18 @@ const freshDb = () => ({
       PropertyTags: [{ PropertyTagID: 1, TagID: 12, TagName: "A" }, { PropertyTagID: 2, TagID: 15, TagName: "B" }],
     },
   ],
+  ContactTypes: [{ ContactTypeID: 6, ContactTypeName: "Customer", Active: true }, { ContactTypeID: 7, ContactTypeName: "Employee", Active: true }],
+  Branches: [{ BranchID: 2, BranchName: "Bear", Active: true }],
+  Divisions: [{ DivisionID: 1, DivisionName: "Enhancement", Active: true }, { DivisionID: 5, DivisionName: "PHC", Active: false }],
+  OpportunityStatuses: [{ OpportunityStatusID: 9, OpportunityStatus: "New", OpportunityStatusName: "New", Active: true }],
+  Companies: [{ CompanyID: 1, CompanyName: "O'Neil Group", Active: true }],
+  PropertyContacts: [{ PropertyID: 1, ContactID: 5, ContactName: "John Test", PrimaryContact: true, BillingContact: false }],
+  Opportunities: [],
+  Activities: [],
   PropertyStatuses: [{ PropertyStatusID: 5, PropertyStatusName: "Customer" }, { PropertyStatusID: 6, PropertyStatusName: "Lost" }],
 });
 
-let db, spec, puts, putStatus, fake, server, base;
+let db, spec, puts, posts, putStatus, fake, server, base;
 
 function put(resource, body) {
   if (resource === "Contacts") {
@@ -74,6 +82,30 @@ function put(resource, body) {
   }
 }
 
+const KEYS = { Companies: "CompanyID", Contacts: "ContactID", Properties: "PropertyID", Opportunities: "OpportunityID", Activities: "ActivityID" };
+function post(resource, body) {
+  const add = (table, row) => db[table].push({ ...(KEYS[table] && { [KEYS[table]]: 1000 + db[table].length }), ...row });
+  const day = (v) => v ?? null;
+  if (resource === "Contacts") add("Contacts", { ...body.Contact, OfficeAddress: body.OfficeAddress ?? {}, HomeAddress: body.HomeAddress ?? {} });
+  else if (resource === "Properties") {
+    const { AddressLine1, City, ZipCode, StateProvinceCode, EmailInvoiceFlag, PrimaryContactID, BillingContactID, ...rest } = body;
+    add("Properties", { ...rest, PropertyAddressLine1: AddressLine1, PropertyAddressCity: City, PropertyAddressZipCode: ZipCode, PropertyAddressStateProvinceCode: StateProvinceCode, EmailInvoice: EmailInvoiceFlag });
+  } else if (resource === "Opportunities") {
+    const { SalesRepID, OperationsMgrID, ...rest } = body;
+    add("Opportunities", { ...rest, SalesRepContactID: SalesRepID, StartDate: day(body.StartDate) });
+  } else if (resource === "Tasks" || resource === "Issues") {
+    const { AssignedTo, ...rest } = body;
+    add("Activities", { ...rest, ActivityType: resource.slice(0, -1), Notes: resource === "Issues" ? null : body.Notes });
+  } else add(resource, body);
+}
+// Just enough OData to run the server's filters, case-insensitive like Aspire's database.
+function matches(filter, row) {
+  const js = filter.replace(/'((?:[^']|'')*)'|(contains|startswith)\(|\b(eq|and|or|true|false)\b|([A-Za-z]\w*)/g, (m, str, fn, op, name) =>
+    str !== undefined ? JSON.stringify(str.replace(/''/g, "'").toLowerCase()) : fn ? `${fn}(` : op ? ({ eq: "===", and: "&&", or: "||" })[op] ?? op : `f("${name}")`);
+  const f = (n) => (typeof row[n] === "string" ? row[n].toLowerCase() : row[n]);
+  return new Function("f", "contains", "startswith", `return ${js}`)(f, (a, b) => !!a?.includes(b), (a, b) => !!a?.startsWith(b));
+}
+
 before(async () => {
   fake = createServer(async (req, res) => {
     let raw = "";
@@ -89,8 +121,14 @@ before(async () => {
       put(resource, JSON.parse(raw));
       return send(200, 1);
     }
-    const m = /^(\w+) eq (\d+)$/.exec(url.searchParams.get("$filter") ?? "");
-    send(200, (db[resource] ?? []).filter((r) => !m || r[m[1]] === +m[2]));
+    if (req.method === "POST") {
+      posts.push({ resource, body: JSON.parse(raw) });
+      if (putStatus !== 200) return send(putStatus, "no");
+      post(resource, JSON.parse(raw));
+      return send(200, "ok");
+    }
+    const filter = url.searchParams.get("$filter");
+    send(200, (db[resource] ?? []).filter((r) => !filter || matches(filter, r)));
   });
   spec = freshSpec();
   await new Promise((r) => fake.listen(0, "127.0.0.1", r));
@@ -107,7 +145,7 @@ async function start(extra = {}) {
   return `http://127.0.0.1:${port}`;
 }
 const children = [];
-beforeEach(() => { db = freshDb(); puts = []; putStatus = 200; });
+beforeEach(() => { db = freshDb(); puts = []; posts = []; putStatus = 200; });
 after(() => { children.forEach((c) => c.kill()); fake.close(); });
 
 async function rpc(method, params, { token = "write", url = `${base}/mcp`, header = true } = {}) {
@@ -195,4 +233,86 @@ test("refuses when Aspire adds a field we would wipe", async () => {
   const r = await rpc("tools/call", { name: "aspire_preview_change", arguments: { resource: "Properties", id: 1, changes: { Note: "n" } } }, { url: `${fresh}/mcp` });
   spec = freshSpec();
   assert.match(r.content[0].text, /doesn't know how to preserve \(Website\)/);
+});
+
+const previewNew = (resource, values) => call("aspire_preview_create", { resource, values });
+const create = (p, extra) => call("aspire_apply_create", { ...applyArgs(p), ...extra });
+const last = (table) => db[table].at(-1);
+
+test("create tools need the write token", async () => {
+  assert.ok((await tools()).includes("aspire_apply_create"));
+  assert.ok(!(await tools({ token: "read" })).includes("aspire_apply_create"));
+});
+test("new contact: preview saves nothing, then creates once", async () => {
+  const p = await previewNew("Contacts", { FirstName: " Ann ", LastName: "Lee", ContactTypeID: 6, MobilePhone: "440-555-0177", OfficeCity: "Parma", OfficeStateProvinceCode: "OH" });
+  assert.match(p.text, /BranchID: "Bear" \(ID 2\) \(filled in by default\)[\s\S]*No likely duplicates/);
+  assert.equal(posts.length, 0);
+  const r = await create(p);
+  assert.match(r.text, /^Created and confirmed: Contacts ContactID 1002, "Ann Lee"\.$/);
+  assert.deepEqual(posts[0].body, {
+    Contact: { Active: true, BranchID: 2, FirstName: "Ann", LastName: "Lee", ContactTypeID: 6, MobilePhone: "440-555-0177" },
+    OfficeAddress: { AddressLine1: null, AddressLine2: null, City: "Parma", StateProvinceCode: "OH", ZipCode: null },
+  });
+  assert.ok((await create(p)).error, "single use");
+  assert.equal(posts.length, 1);
+});
+test("duplicates are flagged and block saving until confirmed", async () => {
+  db.Contacts[0].OfficePhone = "(440) 555-0199";
+  const p = await previewNew("Contacts", { FirstName: "Jon", LastName: "Tset", ContactTypeID: 6, MobilePhone: "1-440-555-0199" });
+  assert.match(p.text, /POSSIBLE DUPLICATES[\s\S]*ContactID 5: John Test/);
+  assert.match((await create(p)).text, /possible duplicates/);
+  assert.equal(posts.length, 0);
+  assert.match((await create(p, { not_a_duplicate: true })).text, /Created and confirmed/);
+  assert.match((await previewNew("Properties", { PropertyName: "New", PropertyStatusID: 5, AddressLine1: "1 York Rd", ZipCode: "44133-1234" })).text, /PropertyID 1: Ruiz/);
+  assert.match((await previewNew("Properties", { PropertyName: "New", PropertyStatusID: 5, AddressLine1: "1 York Rd", ZipCode: "44111" })).text, /No likely duplicates/);
+  assert.match((await previewNew("Companies", { CompanyName: "O'Neil" })).text, /CompanyID 1: O'Neil Group/);
+});
+test("a matching record added after the preview stops the save", async () => {
+  const p = await previewNew("Companies", { CompanyName: "Acme" });
+  db.Companies.push({ CompanyID: 50, CompanyName: "acme" });
+  assert.match((await create(p)).text, /added to Aspire after the preview/);
+  assert.equal(posts.length, 0);
+});
+test("new property, property contact, opportunity, task and issue", async () => {
+  assert.match((await create(await previewNew("Properties", { PropertyName: "Lee Home", PropertyStatusID: 5, AddressLine1: "9 Elm", City: "Parma", PrimaryContactID: 5, EmailInvoiceFlag: true }))).text, /Created and confirmed[\s\S]*not confirmed: PrimaryContactID/);
+  assert.equal(last("Properties").Active, true);
+  db.Contacts.push({ ContactID: 8, FirstName: "Bo", LastName: "Ray" });
+  assert.match((await previewNew("PropertyContacts", { PropertyID: 1, ContactID: 8, PrimaryContact: true })).text, /already John Test/);
+  assert.match((await create(await previewNew("PropertyContacts", { PropertyID: 1, ContactID: 8, BillingContact: true }))).text, /Created and confirmed/);
+  const opp = await create(await previewNew("Opportunities", { OpportunityName: "Patio", PropertyID: 1, OpportunityType: "Work Order", DivisionID: 1, SalesRepID: 5, StartDate: "2027-04-01" }));
+  assert.match(opp.text, /^Created and confirmed: Opportunities OpportunityID 1000, "Patio"\.$/);
+  assert.equal(last("Opportunities").StartDate, "2027-04-01T00:00:00Z");
+  assert.equal(last("Opportunities").OpportunityStatusID, 9);
+  const task = await previewNew("Tasks", { Subject: "Call", AssignedTo: "5, 8", PropertyID: 1 });
+  assert.match(task.text, /"John Test" \(ID 5\), "Bo Ray" \(ID 8\)[\s\S]*may email/);
+  assert.match((await create(task)).text, /ActivityID 1000/);
+  assert.equal(posts.at(-1).body.AssignedTo, "5,8");
+  assert.match((await create(await previewNew("Issues", { Subject: "Call", AssignedTo: "5", Notes: "n", DueDate: "2027-01-05" }))).text, /not confirmed: AssignedTo, Notes/);
+});
+test("create refusals", async () => {
+  const opp = { OpportunityName: "P", PropertyID: 1, OpportunityType: "Work Order", DivisionID: 1, SalesRepID: 5 };
+  for (const [res, v, why] of [
+    ["Contacts", { FirstName: "A" }, /Still needed.*LastName, ContactTypeID/],
+    ["Contacts", { FirstName: "A", LastName: "B", ContactTypeID: 7 }, /Add employees in Aspire/],
+    ["Contacts", { FirstName: "A", LastName: "B", ContactTypeID: 6, HRNotes: "x" }, /can't be set/],
+    ["Contacts", { FirstName: "A", LastName: "B", ContactTypeID: 6, HomeCity: "Parma" }, /needs a state/],
+    ["Opportunities", { ...opp, DivisionID: 5 }, /inactive/],
+    ["Opportunities", { ...opp, OpportunityType: "Job" }, /one of/],
+    ["Opportunities", { ...opp, StartDate: "2027-02-30" }, /real date/],
+    ["Opportunities", { ...opp, PropertyID: 99 }, /No Properties record/],
+    ["Tasks", { Subject: "s", AssignedTo: "99" }, /No Contacts record/],
+    ["PropertyContacts", { PropertyID: 1, ContactID: 5 }, /already on the property/],
+  ]) {
+    const r = await previewNew(res, v);
+    assert.ok(r.error, JSON.stringify([res, v]));
+    assert.match(r.text, why);
+  }
+  assert.equal(posts.length, 0);
+});
+test("create: mismatched values and missing permission", async () => {
+  const p = await previewNew("Companies", { CompanyName: "Acme" });
+  assert.ok((await create(p, { values: { CompanyName: "Other", Active: true } })).error);
+  assert.equal(posts.length, 0);
+  putStatus = 403;
+  assert.match((await create(p)).text, /may not have permission to create Companies/);
 });

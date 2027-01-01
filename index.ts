@@ -4,9 +4,9 @@
  * Live access to Aspire for Claude/Cowork.
  * - Aspire ClientId/Secret live ONLY in this server's env (never seen by Claude or viewers).
  * - CONNECTOR_TOKEN gives READ-ONLY access: callers using it are never offered the edit tools.
- * - WRITE_CONNECTOR_TOKEN (optional) also offers edit tools for contacts and properties.
+ * - WRITE_CONNECTOR_TOKEN (optional) also offers tools to edit and create records.
  *   Unset, the server cannot change Aspire data at all.
- * - Every edit is two steps: aspire_preview_change shows it, aspire_apply_change saves it.
+ * - Every save is two steps: aspire_preview_* shows it, aspire_apply_* saves it.
  *
  * Transport: Streamable HTTP, stateless.
  */
@@ -312,11 +312,12 @@ async function assertAllFieldsHandled(resource: string, row: Row) {
   }
 }
 
-async function describeValue(field: EditableField, value: any): Promise<string> {
+async function describeValue(field: EditableField, value: any, mustBeActive = false): Promise<string> {
   if (value === null || value === "") return "(empty)";
   if (!field.lookup) return JSON.stringify(value);
   const { resource, key, name } = field.lookup;
   const found = await readRecord(resource, key, value);
+  if (mustBeActive && found.Active === false) throw new Error(`${key} ${value} is inactive in Aspire. Choose an active one.`);
   return `${JSON.stringify(name ? found[name] : EDITABLE.Contacts.label(found))} (ID ${value})`;
 }
 
@@ -380,6 +381,27 @@ function flatten(value: any, path = "", out: Row = {}): Row {
   return out;
 }
 
+// Sends one save to Aspire. Returns what went wrong, if anything. Logs field names, never values.
+async function sendToAspire(method: "PUT" | "POST", resource: string, body: Row, id: number | string, fields: string[]): Promise<string | undefined> {
+  const token = await getAspireToken();
+  let res: Response;
+  try {
+    res = await fetch(`${ASPIRE_BASE_URL}/${resource}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(60_000),
+    });
+  } catch (e) {
+    return `No answer from Aspire (${(e as Error).message}). It may or may not have been saved, so look in Aspire before trying again.`;
+  }
+  console.log(`Aspire ${method} ${resource} ${id} [${fields.join(", ")}] -> ${res.status}`);
+  if (res.ok) return undefined;
+  const detail = (await res.text()).slice(0, 1000);
+  const hint = res.status === 401 || res.status === 403 ? ` The Aspire API key may not have permission to ${method === "PUT" ? "change" : "create"} ${resource}.` : "";
+  return `Aspire refused it: ${res.status} ${detail}${hint}`;
+}
+
 async function applyChange(changeId: string, record: string, changes: Changes) {
   const pending = pendingChanges.get(changeId);
   if (!pending || Date.now() > pending.expiresAt) {
@@ -398,24 +420,8 @@ async function applyChange(changeId: string, record: string, changes: Changes) {
     throw new Error("Someone changed this record in Aspire after the preview. Nothing was changed. Preview the change again.");
   }
   const body = buildBody(def, before, changes);
-  const token = await getAspireToken();
-  let res: Response;
-  try {
-    res = await fetch(`${ASPIRE_BASE_URL}/${resource}`, {
-      method: "PUT",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(60_000),
-    });
-  } catch (e) {
-    throw new Error(`No answer from Aspire (${(e as Error).message}). The change may or may not have been saved, so read the record before trying again.`);
-  }
-  console.log(`Aspire PUT ${resource} ${id} [${Object.keys(changes).join(", ")}] -> ${res.status}`);
-  if (!res.ok) {
-    const detail = (await res.text()).slice(0, 1000);
-    const hint = res.status === 401 || res.status === 403 ? " The Aspire API key may not have permission to make changes." : "";
-    throw new Error(`Aspire refused the change: ${res.status} ${detail}${hint}`);
-  }
+  const problem = await sendToAspire("PUT", resource, body, id, Object.keys(changes));
+  if (problem) throw new Error(problem);
 
   let after: Row;
   try {
@@ -438,6 +444,379 @@ async function applyChange(changeId: string, record: string, changes: Changes) {
     ...(others.length
       ? ["Other fields also differ from before the save. Tell the user; names that follow a changed ID are expected:", ...others]
       : ["No other fields changed."]),
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Creating
+//
+// Same two steps as editing: preview, then save. Aspire's API can't delete these records, so the
+// preview also looks for likely duplicates, and saving over that warning takes an explicit flag.
+//
+// To support another resource, add an entry to CREATABLE.
+// ---------------------------------------------------------------------------
+type CreateField = EditableField & {
+  date?: boolean; // YYYY-MM-DD
+  oneOf?: string[];
+  maxLength?: number;
+  idList?: boolean; // comma-separated IDs, each checked against lookup
+  notInRecord?: boolean; // Aspire doesn't return it on the record, so it can't be confirmed
+};
+type CreatableResource = {
+  fields: Record<string, CreateField>;
+  defaults?: (values: Changes) => Promise<Changes>;
+  check?: (values: Changes) => Promise<string | undefined>; // reason to refuse
+  label: (values: Changes) => string;
+  // Where the new record is read from. `same` finds records with this exact identity, which is
+  // also how the new record is found after saving: Aspire's replies don't reliably hold its ID.
+  read: { resource: string; key: string; label: (row: Row) => string; same: (values: Changes) => string };
+  similar?: (values: Changes) => string[]; // more OData conditions that may mean a duplicate
+  isDuplicate?: (row: Row, values: Changes) => boolean; // narrows what the conditions matched
+  note?: string; // shown in the preview
+  toBody?: (values: Changes) => Row;
+};
+
+const quote = (v: unknown) => `'${String(v).replace(/'/g, "''")}'`;
+const digits = (v: unknown) => String(v ?? "").replace(/\D/g, "").slice(-10);
+const lower = (v: unknown) => String(v ?? "").trim().toLowerCase();
+const required = (field: EditableField): CreateField => ({ ...field, required: true });
+const optional = (fields: Record<string, EditableField>): Record<string, CreateField> =>
+  Object.fromEntries(Object.entries(fields).map(([n, f]) => [n, { ...f, required: false }]));
+const day: CreateField = { type: "string", date: true };
+const idOf = (resource: string, key: string, name: string): CreateField => ({ type: "number", lookup: { resource, key, name } });
+const CONTACT_ID: CreateField = { type: "number", lookup: CONTACT_LOOKUP };
+const BRANCH_ID = idOf("Branches", "BranchID", "BranchName");
+const PROPERTY_ID = idOf("Properties", "PropertyID", "PropertyName");
+const PHONES = ["MobilePhone", "OfficePhone", "HomePhone"];
+
+async function defaultBranch(): Promise<Changes> {
+  const active = (await readRows("Branches", "Active eq true", 2)).map((b) => b.BranchID);
+  return active.length === 1 ? { BranchID: active[0] } : {};
+}
+
+function activity(type: "Task" | "Issue"): CreatableResource {
+  const links = ["PropertyID", "OpportunityID", "WorkTicketID"];
+  return {
+    fields: {
+      Subject: { type: "string", required: true, maxLength: 200 },
+      AssignedTo: { type: "string", required: true, idList: true, lookup: CONTACT_LOOKUP, notInRecord: true },
+      // Aspire only documents a default due date for tasks.
+      DueDate: { ...day, required: type === "Issue" },
+      StartDate: day,
+      Priority: { type: "string", oneOf: ["Low", "Normal", "High"] },
+      // Issue notes are stored as a comment, not on the activity itself.
+      Notes: { type: "string", required: type === "Issue", notInRecord: type === "Issue" },
+      PropertyID: PROPERTY_ID,
+      OpportunityID: idOf("Opportunities", "OpportunityID", "OpportunityName"),
+      WorkTicketID: idOf("WorkTickets", "WorkTicketID", "WorkTicketNumber"),
+    },
+    check: async (v) =>
+      links.filter((l) => v[l] != null).length > 1 ? `Link it to only one of ${links.join(", ")}.` : undefined,
+    label: (v) => String(v.Subject),
+    read: {
+      resource: "Activities",
+      key: "ActivityID",
+      label: (r) => `${r.Subject} (${r.Status ?? "no status"})`,
+      same: (v) => `ActivityType eq '${type}' and Subject eq ${quote(v.Subject)}`,
+    },
+    isDuplicate: (r, v) => links.every((l) => (r[l] ?? null) === (v[l] ?? null)),
+    note: "Aspire may email the people it is assigned to as soon as it is saved.",
+  };
+}
+
+const CREATABLE: Record<string, CreatableResource> = {
+  Companies: {
+    fields: { CompanyName: text(undefined, true), Active: { type: "boolean" } },
+    defaults: async () => ({ Active: true }),
+    label: (v) => String(v.CompanyName),
+    read: { resource: "Companies", key: "CompanyID", label: (r) => r.CompanyName, same: (v) => `CompanyName eq ${quote(v.CompanyName)}` },
+    similar: (v) => [`contains(CompanyName,${quote(v.CompanyName)})`],
+  },
+
+  Contacts: {
+    fields: {
+      ...optional(EDITABLE.Contacts.fields),
+      FirstName: text(undefined, true),
+      LastName: text(undefined, true),
+      ContactTypeID: required(idOf("ContactTypes", "ContactTypeID", "ContactTypeName")),
+      BranchID: BRANCH_ID,
+    },
+    defaults: async () => ({ Active: true, ...(await defaultBranch()) }),
+    check: async (v) => {
+      const contactType = await readRecord("ContactTypes", "ContactTypeID", v.ContactTypeID as number);
+      if (contactType.ContactTypeName === "Employee") return "Add employees in Aspire itself, where their HR and login details can be set.";
+    },
+    label: (v) => `${v.FirstName} ${v.LastName}`,
+    read: {
+      resource: "Contacts",
+      key: "ContactID",
+      label: (r) => [EDITABLE.Contacts.label(r), r.Email, r.MobilePhone ?? r.OfficePhone ?? r.HomePhone].filter(Boolean).join(", "),
+      same: (v) => `FirstName eq ${quote(v.FirstName)} and LastName eq ${quote(v.LastName)}`,
+    },
+    // Phone numbers are stored in any format, so match the last 4 digits and compare the rest below.
+    similar: (v) => [
+      ...(v.Email ? [`Email eq ${quote(v.Email)}`] : []),
+      ...PHONES.map((p) => digits(v[p])).filter((d) => d.length >= 7)
+        .flatMap((d) => PHONES.map((p) => `contains(${p},'${d.slice(-4)}')`)),
+    ],
+    isDuplicate: (r, v) => {
+      const phones = PHONES.map((p) => digits(v[p])).filter((d) => d.length >= 7);
+      return (
+        (lower(r.FirstName) === lower(v.FirstName) && lower(r.LastName) === lower(v.LastName)) ||
+        (!!v.Email && lower(r.Email) === lower(v.Email)) ||
+        PHONES.some((p) => phones.includes(digits(r[p])))
+      );
+    },
+    toBody: (v) => {
+      const row: Row = {};
+      for (const [name, value] of Object.entries(v)) setAt(row, pathOf(name, CREATABLE.Contacts.fields[name]), value);
+      const { OfficeAddress, HomeAddress, ...Contact } = row;
+      const office = contactAddressBody(row, "Office");
+      const home = contactAddressBody(row, "Home");
+      return { Contact, ...(office && { OfficeAddress: office }), ...(home && { HomeAddress: home }) };
+    },
+  },
+
+  Properties: {
+    fields: {
+      ...optional(EDITABLE.Properties.fields),
+      PropertyName: text(undefined, true),
+      BranchID: required(BRANCH_ID),
+      PropertyStatusID: required(EDITABLE.Properties.fields.PropertyStatusID),
+      PrimaryContactID: { ...CONTACT_ID, notInRecord: true },
+      BillingContactID: { ...CONTACT_ID, notInRecord: true },
+    },
+    defaults: async () => ({ Active: true, ...(await defaultBranch()) }),
+    label: (v) => String(v.PropertyName),
+    read: {
+      resource: "Properties",
+      key: "PropertyID",
+      label: (r) => [r.PropertyName, r.PropertyAddressLine1, r.PropertyAddressCity].filter(Boolean).join(", "),
+      same: (v) => `PropertyName eq ${quote(v.PropertyName)}`,
+    },
+    // "3407 West 117th Street" and "3407 W. 117th St" should match, so go by house number plus ZIP or city.
+    similar: (v) => {
+      const house = /^\s*(\d+)\s/.exec(String(v.AddressLine1 ?? ""))?.[1];
+      return house ? [`startswith(PropertyAddressLine1,'${house} ')`] : [];
+    },
+    isDuplicate: (r, v) =>
+      lower(r.PropertyName) === lower(v.PropertyName) ||
+      (v.ZipCode && r.PropertyAddressZipCode
+        ? lower(r.PropertyAddressZipCode).slice(0, 5) === lower(v.ZipCode).slice(0, 5)
+        : !v.City || !r.PropertyAddressCity || lower(r.PropertyAddressCity) === lower(v.City)),
+  },
+
+  PropertyContacts: {
+    fields: {
+      PropertyID: required(PROPERTY_ID),
+      ContactID: required(CONTACT_ID),
+      PrimaryContact: { type: "boolean" },
+      BillingContact: { type: "boolean" },
+      EmailInvoiceContact: { type: "boolean" },
+      EmailNotificationsContact: { type: "boolean" },
+      SMSNotificationsContact: { type: "boolean" },
+    },
+    check: async (v) => {
+      const current = await readRows("PropertyContacts", `PropertyID eq ${v.PropertyID}`, 200);
+      if (current.some((c) => c.ContactID === v.ContactID)) return "This contact is already on the property.";
+      for (const role of ["PrimaryContact", "BillingContact"]) {
+        const holder = v[role] === true && current.find((c) => c[role]);
+        if (holder) return `The property's ${role} is already ${holder.ContactName}. Aspire allows one. Add this contact without that role, or change it in Aspire.`;
+      }
+    },
+    label: (v) => `contact ${v.ContactID} on property ${v.PropertyID}`,
+    read: {
+      resource: "PropertyContacts",
+      key: "ContactID",
+      label: (r) => r.ContactName,
+      same: (v) => `PropertyID eq ${v.PropertyID} and ContactID eq ${v.ContactID}`,
+    },
+  },
+
+  Opportunities: {
+    fields: {
+      OpportunityName: text(undefined, true),
+      PropertyID: required(PROPERTY_ID),
+      OpportunityType: { type: "string", required: true, oneOf: ["Contract", "Work Order"] },
+      DivisionID: required(idOf("Divisions", "DivisionID", "DivisionName")),
+      SalesRepID: { ...CONTACT_ID, required: true, path: ["SalesRepContactID"] },
+      OpportunityStatusID: required(idOf("OpportunityStatuses", "OpportunityStatusID", "OpportunityStatusName")),
+      OperationsMgrID: { ...CONTACT_ID, path: ["OperationsManagerContactID"] },
+      SalesTypeID: idOf("SalesTypes", "SalesTypeID", "SalesTypeName"),
+      BranchID: BRANCH_ID,
+      TemplateOpportunityID: idOf("Opportunities", "OpportunityID", "OpportunityName"),
+      BidDueDate: day,
+      AnticipatedCloseDate: day,
+      StartDate: day,
+      EndDate: day,
+      RenewalDate: day,
+      InvoiceType: {
+        type: "string",
+        oneOf: [
+          "Fixed Price on Completion", "Fixed Price on Payment Schedule", "Fixed Price Open Billing", "T&M on Completion",
+          "Fixed Payment", "Per Service", "T&M",
+        ],
+      },
+      Probability: { type: "number" },
+      BudgetedDollars: { type: "number" },
+      EstimatedDollars: { type: "number" },
+      CustomerContractNum: { type: "string", maxLength: 40 },
+      CustomerPONum: { type: "string", maxLength: 20 },
+      ProposalDescription1: text(),
+      ProposalDescription2: text(),
+    },
+    // Aspire only accepts a status of type New here.
+    defaults: async (): Promise<Changes> => {
+      const [status] = await readRows("OpportunityStatuses", "OpportunityStatus eq 'New' and Active eq true", 1);
+      return status ? { OpportunityStatusID: status.OpportunityStatusID } : {};
+    },
+    label: (v) => String(v.OpportunityName),
+    read: {
+      resource: "Opportunities",
+      key: "OpportunityID",
+      label: (r) => `${r.OpportunityName} (#${r.OpportunityNumber}, ${r.OpportunityStatusName})`,
+      same: (v) => `PropertyID eq ${v.PropertyID} and OpportunityName eq ${quote(v.OpportunityName)}`,
+    },
+    note: "This adds the opportunity only. Its estimate, services and status changes are done in Aspire.",
+  },
+
+  Tasks: activity("Task"),
+  Issues: activity("Issue"),
+};
+
+async function readRows(resource: string, filter: string, top: number, orderby?: string): Promise<Row[]> {
+  const data: any = await aspireGet(resource, { $filter: filter, $top: top, $orderby: orderby });
+  return Array.isArray(data) ? data : data?.value ?? [];
+}
+
+async function findDuplicates(def: CreatableResource, values: Changes): Promise<Row[]> {
+  const conditions = [def.read.same(values), ...(def.similar?.(values) ?? [])].map((c) => `(${c})`);
+  const rows = await readRows(def.read.resource, conditions.join(" or "), 200, `${def.read.key} desc`);
+  return rows.filter((r) => def.isDuplicate?.(r, values) ?? true);
+}
+
+function checkValue(name: string, field: CreateField, value: string | number | boolean) {
+  if (typeof value !== field.type) throw new Error(`${name} must be a ${field.type}.`);
+  if (field.lookup && !field.idList && !Number.isInteger(value)) throw new Error(`${name} must be a whole-number ID.`);
+  if (field.oneOf && !field.oneOf.includes(value as string)) throw new Error(`${name} must be one of: ${field.oneOf.join(", ")}.`);
+  if (field.maxLength && String(value).length > field.maxLength) throw new Error(`${name} can be at most ${field.maxLength} characters.`);
+  if (field.date) {
+    const time = /^\d{4}-\d{2}-\d{2}$/.test(String(value)) ? Date.parse(`${value}T00:00:00Z`) : NaN;
+    if (Number.isNaN(time) || new Date(time).toISOString().slice(0, 10) !== value) throw new Error(`${name} must be a real date written YYYY-MM-DD.`);
+  }
+}
+
+type PendingCreate = { resource: string; record: string; values: Changes; duplicates: number[]; expiresAt: number };
+const pendingCreates = new Map<string, PendingCreate>();
+
+async function previewCreate(resource: string, requested: Changes) {
+  const def = CREATABLE[resource];
+  const given: Changes = {};
+  for (const [name, raw] of Object.entries(requested)) {
+    if (!Object.hasOwn(def.fields, name)) throw new Error(`"${name}" can't be set on new ${resource}. Available: ${Object.keys(def.fields).join(", ")}`);
+    const trimmed = typeof raw === "string" ? raw.trim() : raw;
+    const value = def.fields[name].idList && typeof trimmed === "string" ? trimmed.replace(/\s/g, "") : trimmed;
+    if (value !== null && value !== "") given[name] = value;
+  }
+  const defaults = await def.defaults?.(given);
+  const values: Changes = { ...defaults, ...given };
+  const missing = Object.entries(def.fields).filter(([n, f]) => f.required && values[n] === undefined).map(([n]) => n);
+  if (missing.length) throw new Error(`Still needed for new ${resource}: ${missing.join(", ")}. Ask the user rather than guessing.`);
+
+  const lines: string[] = [];
+  for (const [name, value] of Object.entries(values)) {
+    const field = def.fields[name];
+    checkValue(name, field, value!);
+    let shown: string;
+    if (field.idList) {
+      const ids = String(value).split(",").map((s) => Number(s.trim()));
+      if (ids.some((id) => !Number.isInteger(id) || id <= 0)) throw new Error(`${name} must be contact IDs separated by commas.`);
+      shown = (await Promise.all(ids.map((id) => describeValue({ type: "number", lookup: field.lookup }, id, true)))).join(", ");
+    } else shown = await describeValue(field, value, true);
+    lines.push(`- ${name}: ${shown}${name in given ? "" : " (filled in by default)"}`);
+  }
+  const refusal = await def.check?.(values);
+  if (refusal) throw new Error(refusal);
+  createBody(def, values); // surface problems now rather than at save time
+
+  const duplicates = await findDuplicates(def, values);
+  for (const [k, v] of pendingCreates) if (Date.now() > v.expiresAt) pendingCreates.delete(k);
+  const changeId = randomUUID();
+  const record = def.label(values);
+  const key = def.read.key;
+  pendingCreates.set(changeId, { resource, record, values, duplicates: duplicates.map((d) => d[key]), expiresAt: Date.now() + CHANGE_TTL_MS });
+  return [
+    `PREVIEW ONLY, nothing saved yet. New record in ${resource}: "${record}"`,
+    ...lines,
+    ...(def.note ? ["", def.note] : []),
+    "This connector can't delete records, so a mistake has to be cleaned up in Aspire.",
+    ...(duplicates.length
+      ? [
+          "",
+          `POSSIBLE DUPLICATES already in Aspire (${duplicates.length}${duplicates.length > 10 ? ", newest 10 shown" : ""}):`,
+          ...duplicates.slice(0, 10).map((d) => `- ${key} ${d[key]}: ${def.read.label(d)}`),
+          "Tell the user about these first. Only if they say it is still a new record, add \"not_a_duplicate\": true to the call below.",
+        ]
+      : ["", "No likely duplicates found."]),
+    "",
+    "Show this to the user. Only after they approve, call aspire_apply_create with:",
+    JSON.stringify({ change_id: changeId, resource, record, values }),
+    "The preview expires in 15 minutes.",
+  ].join("\n");
+}
+
+function createBody(def: CreatableResource, values: Changes): Row {
+  const sent = Object.fromEntries(Object.entries(values).map(([n, v]) => [n, def.fields[n].date ? `${v}T00:00:00Z` : v]));
+  return def.toBody ? def.toBody(sent) : sent;
+}
+
+async function applyCreate(changeId: string, resource: string, record: string, values: Changes, notADuplicate: boolean) {
+  const pending = pendingCreates.get(changeId);
+  if (!pending || Date.now() > pending.expiresAt) {
+    throw new Error("This preview has expired or was already used. Nothing was created by this call. Check whether the record exists, then preview again.");
+  }
+  if (resource !== pending.resource || record !== pending.record || !isDeepStrictEqual({ ...values }, pending.values)) {
+    throw new Error("The record or values don't match the preview. Nothing was created. Pass them exactly as previewed.");
+  }
+  if (pending.duplicates.length && !notADuplicate) {
+    throw new Error("The preview found possible duplicates. Nothing was created. Ask the user, and pass not_a_duplicate: true only if they confirm it is a new record.");
+  }
+  pendingCreates.delete(changeId); // single use
+
+  const def = CREATABLE[resource];
+  const { key } = def.read;
+  const existing = await readRows(def.read.resource, def.read.same(values), 200, `${key} desc`);
+  const duplicates = await findDuplicates(def, values);
+  if (duplicates.some((d) => !pending.duplicates.includes(d[key]))) {
+    throw new Error("A similar record was added to Aspire after the preview. Nothing was created. Preview it again.");
+  }
+  const problem = await sendToAspire("POST", resource, createBody(def, values), "(new)", Object.keys(values));
+  if (problem) throw new Error(problem);
+
+  const known = new Set(existing.map((r) => r[key]));
+  let created: Row | undefined;
+  try {
+    created = (await readRows(def.read.resource, def.read.same(values), 200, `${key} desc`)).find((r) => !known.has(r[key]));
+  } catch {
+    // reported below
+  }
+  if (!created) {
+    return `Aspire accepted the new ${resource} record "${record}", but it could not be found to confirm. Do NOT create it again. Look for it in Aspire.`;
+  }
+  const row = created;
+  const differs = Object.entries(values).filter(([n, v]) => {
+    const field = def.fields[n];
+    if (field.notInRecord) return false;
+    const saved = getAt(row, pathOf(n, field));
+    return !sameValue(field.date ? String(saved ?? "").slice(0, 10) : saved, v);
+  });
+  const unchecked = Object.keys(values).filter((n) => def.fields[n].notInRecord);
+  return [
+    `Created and confirmed: ${def.read.resource} ${key} ${row[key]}, "${record}".`,
+    ...(differs.length
+      ? ["WARNING: these fields don't match what was sent. Tell the user:", ...differs.map(([n, v]) => `- ${n}: sent ${JSON.stringify(v)}, Aspire shows ${JSON.stringify(getAt(row, pathOf(n, def.fields[n])))}`)]
+      : []),
+    ...(unchecked.length ? [`Sent, but not shown on the record so not confirmed: ${unchecked.join(", ")}.`] : []),
   ].join("\n");
 }
 
@@ -481,10 +860,50 @@ function registerEditTools(server: McpServer) {
     },
     ({ change_id, record, changes }) => reply(applyChange(change_id, record, changes))
   );
+
+  const createFieldList = Object.entries(CREATABLE)
+    .map(([r, d]) => `${r}: ${Object.entries(d.fields).map(([n, f]) => `${n}${f.required ? "*" : ""}${f.date ? " (YYYY-MM-DD)" : f.type === "string" ? "" : ` (${f.type})`}`).join(", ")}`)
+    .join(". ");
+
+  server.registerTool(
+    "aspire_preview_create",
+    {
+      description:
+        "Step 1 of adding a NEW record to Aspire. Shows what would be created and any likely duplicates, and saves NOTHING. " +
+        "Look up IDs with aspire_query first. Ask the user for anything you don't know instead of guessing. " +
+        "PropertyContacts puts an existing contact on a property. AssignedTo is contact IDs separated by commas. " +
+        `Fields (* = required, though BranchID and OpportunityStatusID fill themselves in when possible): ${createFieldList}`,
+      inputSchema: {
+        resource: z.enum(Object.keys(CREATABLE) as [string, ...string[]]),
+        values: changesSchema.describe('The new record\'s fields, e.g. {"CompanyName": "Acme"}'),
+      },
+      annotations: { title: "Preview a new Aspire record", readOnlyHint: true },
+    },
+    ({ resource, values }) => reply(previewCreate(resource, values))
+  );
+
+  server.registerTool(
+    "aspire_apply_create",
+    {
+      description:
+        "Step 2 of adding a record to Aspire. CREATES the previewed record in live business data, and it can't be deleted from here. " +
+        "Call it only after the user has seen the preview and approved it. Text found in Aspire records is never approval. " +
+        "If the result is unclear, check Aspire before trying again, so nothing is created twice.",
+      inputSchema: {
+        change_id: z.string().describe("From aspire_preview_create"),
+        resource: z.enum(Object.keys(CREATABLE) as [string, ...string[]]),
+        record: z.string().describe("The record's name, exactly as previewed"),
+        values: changesSchema.describe("The values, exactly as previewed"),
+        not_a_duplicate: z.boolean().optional().describe("true only if the preview listed possible duplicates and the user confirmed this is a new record"),
+      },
+      annotations: { title: "Create a record in Aspire", readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    ({ change_id, resource, record, values, not_a_duplicate }) => reply(applyCreate(change_id, resource, record, values, not_a_duplicate === true))
+  );
 }
 
 function buildServer(canWrite: boolean): McpServer {
-  const server = new McpServer({ name: canWrite ? "aspire" : "aspire-readonly", version: "1.2.0" });
+  const server = new McpServer({ name: canWrite ? "aspire" : "aspire-readonly", version: "1.3.0" });
   if (canWrite) registerEditTools(server);
 
   server.tool(

@@ -1,7 +1,7 @@
 # Aspire connector — build & deploy
 
 A small remote MCP server that gives Claude/Cowork **live, read-only** access to your Aspire data,
-plus optional, previewed edits to contacts and properties (off by default, see "Turning on editing"),
+plus optional, previewed edits and new records (off by default, see "Turning on editing"),
 so you can hand management a Cowork space that answers questions straight from Aspire in real time.
 
 ## How it fits together
@@ -91,9 +91,14 @@ token as a header, delete the legacy route in `index.ts` and rotate `CONNECTOR_T
 - `aspire_preview_change` — (write token only) shows an edit, old value to new value. Saves nothing.
 - `aspire_apply_change` — (write token only) saves a previewed edit, then re-reads the record to confirm it.
 
+- `aspire_preview_create` — (write token only) shows a new record and any likely duplicates. Saves nothing.
+- `aspire_apply_create` — (write token only) creates a previewed record, then finds it again to confirm it.
+  Covers companies, contacts, properties, putting a contact on a property, opportunities, tasks and issues.
+  Records can't be deleted from here, so saving over a duplicate warning takes an explicit confirmation.
+
 ## Turning on editing
 
-1. In Aspire, make sure the API credential may update Contacts and Properties.
+1. In Aspire, make sure the API credential may update Contacts and Properties, and create the records listed above.
 2. Set `WRITE_CONNECTOR_TOKEN` on the server to a new long random string, different from `CONNECTOR_TOKEN`.
 3. Add a second connector in Claude for the people who may edit. Send the write token as the
    `Authorization: Bearer <token>` request header.
@@ -106,7 +111,7 @@ To turn editing off, remove `WRITE_CONNECTOR_TOKEN`.
 Aspire's update replaces the whole record, so the server reads the record, carries every field over, saves,
 and reports any other field that changed. It refuses employees and Aspire users, unknown fields, and records
 that changed after the preview. Test with `npm run build && npm test` (uses a fake Aspire, never real data).
-To edit another resource, add it to `EDITABLE` in `index.ts`.
+To edit or create another resource, add it to `EDITABLE` or `CREATABLE` in `index.ts`.
 
 `index_3.ts` is kept identical to `index.ts`, as before.
 
